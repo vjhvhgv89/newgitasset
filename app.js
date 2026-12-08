@@ -359,13 +359,136 @@
   }
 
   // =========================================================================
-  // Firebase Cloud Database Synchronization
+  // Safe LocalStorage Helpers & Firebase Cloud Database Synchronization
   // =========================================================================
 
+  function safeSetStorage(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      console.warn(`Could not save "${key}" to localStorage:`, e);
+      return false;
+    }
+  }
+
+  function stripHeavyImagesForCache(tasks) {
+    return (tasks || []).map(task => {
+      const cloned = { ...task };
+      if (typeof cloned.proofImage === 'string' && cloned.proofImage.startsWith('data:image/') && cloned.proofImage.length > 2048) {
+        cloned.proofImage = null;
+      }
+      if (Array.isArray(cloned.proofImages)) {
+        delete cloned.proofImages;
+      }
+      if (Array.isArray(cloned.comments)) {
+        cloned.comments = cloned.comments.map(c => {
+          const cc = { ...c };
+          if (typeof cc.proofImage === 'string' && cc.proofImage.startsWith('data:image/') && cc.proofImage.length > 2048) {
+            cc.proofImage = null;
+          }
+          if (Array.isArray(cc.proofImages)) {
+            delete cc.proofImages;
+          }
+          return cc;
+        });
+      }
+      return cloned;
+    });
+  }
+
+  function cacheTasksSafely(tasks) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks || []));
+      return true;
+    } catch (e) {
+      console.warn('Tasks localStorage cache exceeded quota, falling back to lightweight cache:', e);
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stripHeavyImagesForCache(tasks)));
+        return true;
+      } catch (innerErr) {
+        console.warn('Could not save lightweight tasks cache to localStorage:', innerErr);
+        try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        return false;
+      }
+    }
+  }
+
+  function stripUndefinedDeep(value) {
+    if (Array.isArray(value)) {
+      return value.map(item => stripUndefinedDeep(item));
+    }
+    if (value && typeof value === 'object' && !(value instanceof Date)) {
+      const out = {};
+      Object.keys(value).forEach(k => {
+        if (value[k] !== undefined) {
+          out[k] = stripUndefinedDeep(value[k]);
+        }
+      });
+      return out;
+    }
+    return value;
+  }
+
+  function generateUniqueCommentId() {
+    return 'c-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
+  }
+
+  function getCloudSaveErrorMessage(err, actionLabel) {
+    const errMsg = (err && err.message) ? err.message.toLowerCase() : '';
+    if (errMsg.includes('size') || errMsg.includes('1048576') || errMsg.includes('exceeds')) {
+      return `Could not ${actionLabel} because this task exceeds the cloud document size limit (1 MB). Try removing or using fewer photos.`;
+    }
+    return `Could not ${actionLabel} to Cloud. Please check your connection and try again.`;
+  }
+
   function syncTaskToCloud(task) {
-    if (!isFirebaseReady || !db) return;
-    db.collection('tasks').doc(task.id).set(task).catch(err => {
+    if (!isFirebaseReady || !db || !task || !task.id) return Promise.resolve();
+    const cleanTask = stripUndefinedDeep(task);
+    return db.collection('tasks').doc(task.id).set(cleanTask).catch(err => {
       console.warn('Error saving task to Firebase:', err);
+    });
+  }
+
+  function mutateTaskInCloud(taskId, mutatorFn, fallbackTask) {
+    const applyLocally = () => {
+      const idx = state.tasks.findIndex(t => t.id === taskId);
+      const base = idx !== -1 ? state.tasks[idx] : fallbackTask;
+      if (!base) return null;
+      const cloned = JSON.parse(JSON.stringify(base));
+      const updated = mutatorFn(cloned);
+      if (updated === null) return null;
+      const finalTask = updated || cloned;
+      if (idx !== -1) state.tasks[idx] = finalTask;
+      return finalTask;
+    };
+
+    if (!isFirebaseReady || !db) {
+      return Promise.resolve(applyLocally());
+    }
+
+    const ref = db.collection('tasks').doc(taskId);
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      let baseTask = snap.exists ? snap.data() : (fallbackTask ? JSON.parse(JSON.stringify(fallbackTask)) : null);
+      if (!baseTask) return null;
+      if (!baseTask.id) baseTask.id = taskId;
+
+      const mutated = mutatorFn(baseTask);
+      if (mutated === null) return null;
+      const finalTask = stripUndefinedDeep(mutated || baseTask);
+
+      tx.set(ref, finalTask);
+      return finalTask;
+    }).then((committedTask) => {
+      if (committedTask) {
+        const idx = state.tasks.findIndex(t => t.id === taskId);
+        if (idx !== -1) {
+          state.tasks[idx] = committedTask;
+        }
+      }
+      return committedTask;
     });
   }
 
@@ -424,14 +547,14 @@
       } else if (!snapshot.empty && cloudStores.length > 0) {
         cloudStores.sort((a, b) => (a.createdAt || a.name || '').localeCompare(b.createdAt || b.name || ''));
         state.storeAccounts = cloudStores;
-        localStorage.setItem(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
+        safeSetStorage(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
         syncStoreOptions();
         renderStoreAccountsList();
         render();
       } else if (snapshot.empty && (!state.storeAccounts || state.storeAccounts.length === 0)) {
         state.storeAccounts = [...DEFAULT_STORES];
         state.storeAccounts.forEach(s => syncStoreToCloud(s));
-        localStorage.setItem(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
+        safeSetStorage(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
         syncStoreOptions();
         renderStoreAccountsList();
         render();
@@ -445,7 +568,6 @@
       const cloudTasks = [];
       snapshot.forEach(doc => {
         const t = doc.data();
-        const docData = doc.data();
         // Recurring vs One-Time Maintenance status & cycle handling
         if (t.cycle && t.cycle !== 'One-Time Inspection') {
           if (t.comments && t.comments.length) {
@@ -505,7 +627,7 @@
             }
           }
         });
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tasks));
+        cacheTasksSafely(state.tasks);
         render();
       }
     }, err => {
@@ -518,12 +640,12 @@
         const data = doc.data();
         if (data.categories && Array.isArray(data.categories)) {
           state.categories = data.categories;
-          localStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(state.categories));
+          safeSetStorage(CATEGORIES_STORAGE_KEY, JSON.stringify(state.categories));
           syncCategoryOptions();
         }
         if (data.conditions && Array.isArray(data.conditions)) {
           state.conditions = data.conditions;
-          localStorage.setItem(CONDITIONS_STORAGE_KEY, JSON.stringify(state.conditions));
+          safeSetStorage(CONDITIONS_STORAGE_KEY, JSON.stringify(state.conditions));
           syncConditionOptions();
         }
         render();
@@ -553,7 +675,7 @@
         });
 
         state.notifications = cloudNotifs;
-        localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
+        safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
         renderNotifications();
       }
     }, err => {
@@ -563,16 +685,12 @@
 
   // Save to localStorage & Cloud
   function saveState() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tasks));
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(state.auth));
-      localStorage.setItem(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
-      localStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(state.categories));
-      localStorage.setItem(CONDITIONS_STORAGE_KEY, JSON.stringify(state.conditions));
-      localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications || []));
-    } catch (e) {
-      console.warn('Could not save to localStorage:', e);
-    }
+    safeSetStorage(AUTH_STORAGE_KEY, JSON.stringify(state.auth));
+    safeSetStorage(STORES_STORAGE_KEY, JSON.stringify(state.storeAccounts));
+    safeSetStorage(CATEGORIES_STORAGE_KEY, JSON.stringify(state.categories));
+    safeSetStorage(CONDITIONS_STORAGE_KEY, JSON.stringify(state.conditions));
+    safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications || []));
+    cacheTasksSafely(state.tasks);
   }
 
   // Load initial state from storage
@@ -674,7 +792,7 @@
         }
       }
     });
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tasks));
+    cacheTasksSafely(state.tasks);
   }
 
   // DOM Elements Cache
@@ -1037,7 +1155,7 @@
     state.notifications = state.notifications || [];
     state.notifications.unshift(notif);
     if (state.notifications.length > 50) state.notifications.pop();
-    localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
+    safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
 
     // Push to Firestore Cloud
     if (isFirebaseReady && db) {
@@ -1151,7 +1269,7 @@
     notif.readBy = notif.readBy || [];
     if (!notif.readBy.includes(userRoleOrStore)) {
       notif.readBy.push(userRoleOrStore);
-      localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
+      safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
       if (isFirebaseReady && db) {
         db.collection('notifications').doc(notif.id).update({ readBy: notif.readBy }).catch(() => {});
       }
@@ -1172,7 +1290,7 @@
         }
       }
     });
-    localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
+    safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
     renderNotifications();
     showToast('All notifications marked as read');
   }
@@ -1180,7 +1298,7 @@
   function clearNotifications() {
     const userRoleOrStore = isAdmin() ? 'admin' : (state.auth.store || 'store');
     state.notifications = (state.notifications || []).filter(n => !isNotificationRelevant(n));
-    localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
+    safeSetStorage(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(state.notifications));
     renderNotifications();
     showToast('Notifications cleared');
   }
@@ -2669,7 +2787,7 @@
 
     if (el.commentsDrawer && el.commentsDrawer.classList.contains('open') && state.activeDrawerTaskId) {
       const activeT = state.tasks.find(t => t.id === state.activeDrawerTaskId);
-      if (activeT) updateDrawerBadges(activeT);
+      if (activeT) refreshOpenDrawerView(activeT);
     }
   }
 
@@ -2865,12 +2983,12 @@
         }
       });
       if (updatedTaskCount > 0) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tasks));
+        cacheTasksSafely(state.tasks);
       }
 
       if (state.auth.store === oldName) {
         state.auth.store = newName;
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(state.auth));
+        safeSetStorage(AUTH_STORAGE_KEY, JSON.stringify(state.auth));
       }
     }
 
@@ -3202,35 +3320,44 @@
     showToast(`Restored "${task.assetName}" back to ${task.store} active tasks.`);
   }
 
-  function restoreComment(taskId, commentId) {
+  async function restoreComment(taskId, commentId) {
     if (!isAdmin()) return;
     const task = state.tasks.find(t => t.id === taskId);
     if (!task) return;
-    const comment = (task.comments || []).find(c => c.id === commentId);
-    if (!comment) return;
+    const localComment = (task.comments || []).find(c => c.id === commentId);
+    if (!localComment) return;
 
-    comment.isDeleted = false;
-    delete comment.deletedAt;
-    delete comment.deletedBy;
+    const applyRestore = (targetTask) => {
+      const c = (targetTask.comments || []).find(item => item.id === commentId);
+      if (!c) return null;
+      c.isDeleted = false;
+      delete c.deletedAt;
+      delete c.deletedBy;
+      if (c.proofImage && !targetTask.proofImage) {
+        targetTask.proofImage = c.proofImage;
+      }
+      if (c.remarks && !targetTask.completionRemarks) {
+        targetTask.completionRemarks = c.remarks;
+      }
+      return targetTask;
+    };
 
-    // Restore proof image to task if task currently lacks an active proofImage
-    if (comment.proofImage && !task.proofImage) {
-      task.proofImage = comment.proofImage;
+    try {
+      const committed = await mutateTaskInCloud(taskId, applyRestore, task);
+      if (!committed) return;
+      saveState();
+
+      if (state.activeDrawerTaskId === taskId) {
+        switchDrawerTab(state.drawerActiveTab || 'all');
+      }
+      render();
+      updateKPIsAndHeader();
+      renderRecycleBinModal();
+      showToast(`Restored remark and photo back to "${committed.assetName}".`);
+    } catch (err) {
+      console.warn('Error restoring comment:', err);
+      alert('Failed to sync restored remark to Cloud. Please check your connection and try again.');
     }
-    if (comment.remarks && !task.completionRemarks) {
-      task.completionRemarks = comment.remarks;
-    }
-
-    saveState();
-    syncTaskToCloud(task);
-
-    if (state.activeDrawerTaskId === taskId) {
-      switchDrawerTab(state.drawerActiveTab || 'all');
-    }
-    render();
-    updateKPIsAndHeader();
-    renderRecycleBinModal();
-    showToast(`Restored remark and photo back to "${task.assetName}".`);
   }
 
   function permanentlyDeleteComment(taskId, commentId) {
@@ -3239,7 +3366,6 @@
     if (!task) return;
     const commentIdx = (task.comments || []).findIndex(c => c.id === commentId);
     if (commentIdx === -1) return;
-    const comment = task.comments[commentIdx];
 
     showConfirmModal({
       title: 'Permanently Delete Remark?',
@@ -3247,27 +3373,38 @@
       iconType: 'danger',
       okText: 'Delete Forever',
       okClass: 'btn-danger',
-      onConfirm: () => {
-        const delProof = comment.proofImage;
-        task.comments.splice(commentIdx, 1);
+      onConfirm: async () => {
+        const applyPermanentDelete = (targetTask) => {
+          const idx = (targetTask.comments || []).findIndex(c => c.id === commentId);
+          if (idx === -1) return targetTask;
+          const delProof = targetTask.comments[idx].proofImage;
+          targetTask.comments.splice(idx, 1);
 
-        if (delProof && task.proofImage === delProof) {
-          const remainingProof = (task.comments || [])
-            .filter(c => !c.isDeleted && c.proofImage)
-            .reverse()[0]?.proofImage || null;
-          task.proofImage = remainingProof;
+          if (delProof && targetTask.proofImage === delProof) {
+            const remainingProof = (targetTask.comments || [])
+              .filter(c => !c.isDeleted && c.proofImage)
+              .reverse()[0]?.proofImage || null;
+            targetTask.proofImage = remainingProof;
+          }
+          return targetTask;
+        };
+
+        try {
+          const committed = await mutateTaskInCloud(taskId, applyPermanentDelete, task);
+          if (!committed) return;
+          saveState();
+
+          if (state.activeDrawerTaskId === taskId) {
+            switchDrawerTab(state.drawerActiveTab || 'all');
+          }
+          render();
+          updateKPIsAndHeader();
+          renderRecycleBinModal();
+          showToast('Remark permanently deleted.');
+        } catch (err) {
+          console.warn('Error permanently deleting comment:', err);
+          alert('Failed to permanently delete remark from Cloud. Please check your connection and try again.');
         }
-
-        saveState();
-        syncTaskToCloud(task);
-
-        if (state.activeDrawerTaskId === taskId) {
-          switchDrawerTab(state.drawerActiveTab || 'all');
-        }
-        render();
-        updateKPIsAndHeader();
-        renderRecycleBinModal();
-        showToast('Remark permanently deleted.');
       }
     });
   }
@@ -3285,37 +3422,49 @@
       iconType: 'danger',
       okText: 'Move to Trash',
       okClass: 'btn-danger',
-      onConfirm: () => {
-        comment.isDeleted = true;
-        comment.deletedAt = new Date().toISOString();
-        comment.deletedBy = getCurrentUserLabel();
+      onConfirm: async () => {
+        const deletedAt = new Date().toISOString();
+        const deletedBy = getCurrentUserLabel();
+        const applySoftDelete = (targetTask) => {
+          const c = (targetTask.comments || []).find(item => item.id === commentId);
+          if (!c) return targetTask;
+          c.isDeleted = true;
+          c.deletedAt = deletedAt;
+          c.deletedBy = deletedBy;
 
-        // If the task's active proofImage came from this comment, clear or recompute it
-        if (comment.proofImage && (task.proofImage === comment.proofImage || !task.proofImage)) {
-          const remainingProof = (task.comments || [])
-            .filter(c => c.id !== commentId && !c.isDeleted && c.proofImage)
-            .reverse()[0]?.proofImage || null;
-          task.proofImage = remainingProof;
-        }
-        if (comment.remarks && task.completionRemarks === comment.remarks) {
-          const remainingRemarks = (task.comments || [])
-            .filter(c => c.id !== commentId && !c.isDeleted && c.remarks)
-            .reverse()[0]?.remarks || '';
-          task.completionRemarks = remainingRemarks;
-        }
+          if (c.proofImage && (targetTask.proofImage === c.proofImage || !targetTask.proofImage)) {
+            const remainingProof = (targetTask.comments || [])
+              .filter(item => item.id !== commentId && !item.isDeleted && item.proofImage)
+              .reverse()[0]?.proofImage || null;
+            targetTask.proofImage = remainingProof;
+          }
+          if (c.remarks && targetTask.completionRemarks === c.remarks) {
+            const remainingRemarks = (targetTask.comments || [])
+              .filter(item => item.id !== commentId && !item.isDeleted && item.remarks)
+              .reverse()[0]?.remarks || '';
+            targetTask.completionRemarks = remainingRemarks;
+          }
+          return targetTask;
+        };
 
-        saveState();
-        syncTaskToCloud(task);
+        try {
+          const committed = await mutateTaskInCloud(taskId, applySoftDelete, task);
+          if (!committed) return;
+          saveState();
 
-        if (state.activeDrawerTaskId === taskId) {
-          switchDrawerTab(state.drawerActiveTab || 'all');
+          if (state.activeDrawerTaskId === taskId) {
+            switchDrawerTab(state.drawerActiveTab || 'all');
+          }
+          render();
+          updateKPIsAndHeader();
+          if (el.recycleBinModal && el.recycleBinModal.classList.contains('open')) {
+            renderRecycleBinModal();
+          }
+          showToast('Remark and uploaded image moved to Recycle Bin.');
+        } catch (err) {
+          console.warn('Error deleting comment to recycle bin:', err);
+          alert('Failed to delete remark from Cloud. Please check your connection and try again.');
         }
-        render();
-        updateKPIsAndHeader();
-        if (el.recycleBinModal && el.recycleBinModal.classList.contains('open')) {
-          renderRecycleBinModal();
-        }
-        showToast('Remark and uploaded image moved to Recycle Bin.');
       }
     });
   }
@@ -3864,8 +4013,12 @@
     }
   }
 
-  function handleCompletionFormSubmit(e) {
+  let isSubmittingCompletion = false;
+
+  async function handleCompletionFormSubmit(e) {
     e.preventDefault();
+    if (isSubmittingCompletion) return;
+
     const taskId = el.completionTaskId.value;
     const task = state.tasks.find(t => t.id === taskId);
     if (!task) return;
@@ -3892,7 +4045,7 @@
     }
 
     const attachedPhotos = (state.completionAttachedImages && state.completionAttachedImages.length)
-      ? state.completionAttachedImages
+      ? [...state.completionAttachedImages]
       : (state.completionAttachedImageData ? [state.completionAttachedImageData] : []);
 
     if (attachedPhotos.length === 0) {
@@ -3917,11 +4070,8 @@
       nextStatusText = `\nNext ${task.cycle} Maintenance Scheduled: ${formatDateDisplay(nextDate)} (${nextMeta.label})`;
     }
 
-    // 2. Log completion milestone into remarks section:
-    // "completed history will be found only on the remarks section indicated the task date sched and when its completed and the next cycle date"
-    task.comments = task.comments || [];
-    task.comments.push({
-      id: 'c-' + Date.now(),
+    const verificationComment = {
+      id: generateUniqueCommentId(),
       author: `${staffName} (${task.store})`,
       role: isAdmin() ? 'admin' : 'store',
       text: `✅ Maintenance Completed\nTask Scheduled Date: ${formatDateDisplay(scheduledDate)}\nCompleted on: ${formatDateDisplay(completionDate)} by ${staffName}\nNext Cycle Date: ${nextDate ? formatDateDisplay(nextDate) : 'None (One-Time)'}\nRemarks: ${remarks}`,
@@ -3931,54 +4081,83 @@
       nextCycleDueDate: nextDate || null,
       nextScheduleText: nextStatusText ? nextStatusText.trim() : '',
       proofImage: proofUrl,
-      proofImages: attachedPhotos,
       timestamp: nowIso,
       isVerification: true
-    });
-
-    // 3. For recurring maintenance: roll schedule to the Next Cycle Date so it continues in active schedules
-    if (nextDate && task.cycle !== 'One-Time Inspection') {
-      task.dueDate = nextDate;
-      task.nextCycleDueDate = calculateNextCycleDate(nextDate, task.cycle);
-      task.status = calculateDateStatus(nextDate);
-      task.completedAt = null;
-      task.completedBy = null;
-    } else {
-      task.status = 'Upcoming';
-      task.completedAt = completionDate;
-      task.completedBy = staffName;
-    }
-    task.condition = condition;
-    task.completionRemarks = remarks;
-    task.proofImage = proofUrl;
-    task.proofImages = attachedPhotos;
-
-    saveState();
-    syncTaskToCloud(task);
-
-    // Notify Admin that task has been completed with photo verification
-    sendAppNotification({
-      target: 'admin',
-      type: 'task_completed',
-      title: 'Task Completed & Verified',
-      message: `${staffName} (${task.store}) completed maintenance on "${task.assetName}" with verified photo proof.`,
-      taskId: task.id,
-      sender: `${staffName} (${task.store})`
-    });
-
-    closeCompletionModal();
-    render();
-
-    if (nextDate && task.cycle !== 'One-Time Inspection') {
-      const nextCycleStatus = calculateDateStatus(nextDate);
-      const nextMeta = getStatusMeta(nextCycleStatus);
-      showToast(`Task completed on ${formatDateDisplay(completionDate)}! Next ${task.cycle} cycle: ${formatDateDisplay(nextDate)} (${nextMeta.label})`);
-    } else {
-      showToast(`Task marked completed on ${formatDateDisplay(completionDate)} with verified photo!`);
+    };
+    if (attachedPhotos.length > 1) {
+      verificationComment.proofImages = attachedPhotos;
     }
 
-    if (state.activeDrawerTaskId === taskId) {
-      openCommentsDrawer(taskId);
+    const submitBtn = el.completionForm ? el.completionForm.querySelector('button[type="submit"]') : null;
+    const originalBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+    isSubmittingCompletion = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Saving...';
+    }
+
+    try {
+      const committedTask = await mutateTaskInCloud(taskId, (targetTask) => {
+        targetTask.comments = targetTask.comments || [];
+        if (!targetTask.comments.some(c => c.id === verificationComment.id)) {
+          targetTask.comments.push(verificationComment);
+        }
+
+        if (nextDate && targetTask.cycle !== 'One-Time Inspection') {
+          targetTask.dueDate = nextDate;
+          targetTask.nextCycleDueDate = calculateNextCycleDate(nextDate, targetTask.cycle);
+          targetTask.status = calculateDateStatus(nextDate);
+          targetTask.completedAt = null;
+          targetTask.completedBy = null;
+        } else {
+          targetTask.status = 'Upcoming';
+          targetTask.completedAt = completionDate;
+          targetTask.completedBy = staffName;
+        }
+        targetTask.condition = condition;
+        targetTask.completionRemarks = remarks;
+        targetTask.proofImage = proofUrl;
+        delete targetTask.proofImages;
+        return targetTask;
+      }, task);
+
+      if (!committedTask) return;
+
+      saveState();
+
+      // Notify Admin that task has been completed with photo verification
+      sendAppNotification({
+        target: 'admin',
+        type: 'task_completed',
+        title: 'Task Completed & Verified',
+        message: `${staffName} (${committedTask.store}) completed maintenance on "${committedTask.assetName}" with verified photo proof.`,
+        taskId: committedTask.id,
+        sender: `${staffName} (${committedTask.store})`
+      });
+
+      closeCompletionModal();
+      render();
+
+      if (nextDate && committedTask.cycle !== 'One-Time Inspection') {
+        const nextCycleStatus = calculateDateStatus(nextDate);
+        const nextMeta = getStatusMeta(nextCycleStatus);
+        showToast(`Task completed on ${formatDateDisplay(completionDate)}! Next ${committedTask.cycle} cycle: ${formatDateDisplay(nextDate)} (${nextMeta.label})`);
+      } else {
+        showToast(`Task marked completed on ${formatDateDisplay(completionDate)} with verified photo!`);
+      }
+
+      if (state.activeDrawerTaskId === taskId) {
+        openCommentsDrawer(taskId);
+      }
+    } catch (err) {
+      console.warn('Error completing task in cloud:', err);
+      alert(getCloudSaveErrorMessage(err, 'save task completion'));
+    } finally {
+      isSubmittingCompletion = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = originalBtnHtml;
+      }
     }
   }
 
@@ -4324,7 +4503,7 @@
   }
 
   // Switch Drawer Segmented Tabs
-  function switchDrawerTab(tabName) {
+  function switchDrawerTab(tabName, options = {}) {
     state.drawerActiveTab = tabName;
     const tabBtns = document.querySelectorAll('.drawer-tab-btn');
     tabBtns.forEach(btn => {
@@ -4349,13 +4528,37 @@
     } else {
       if (el.drawerViewPhotos) el.drawerViewPhotos.classList.add('hidden');
       if (el.drawerViewTimeline) el.drawerViewTimeline.classList.remove('hidden');
-      renderTimelineStream(task, tabName);
+      renderTimelineStream(task, tabName, options);
     }
   }
 
+  function refreshOpenDrawerView(task) {
+    if (!task) return;
+    const status = getTaskDisplayStatus(task);
+    const meta = getStatusMeta(status);
+    if (el.drawerStatusBadge) {
+      el.drawerStatusBadge.textContent = meta.label;
+      el.drawerStatusBadge.className = `status-chip ${meta.className}`;
+    }
+    if (el.drawerDueBadge) {
+      el.drawerDueBadge.textContent = (task.status === 'Completed' && task.completedAt && task.cycle === 'One-Time Inspection')
+        ? `Completed: ${formatDateDisplay(task.completedAt)}`
+        : `Due: ${formatDateDisplay(task.dueDate)}`;
+    }
+    if (el.drawerConditionBadge) el.drawerConditionBadge.textContent = `Condition: ${task.condition}`;
+    if (el.drawerCycleBadge) el.drawerCycleBadge.textContent = `Cycle: ${task.cycle || 'Monthly'}`;
+
+    switchDrawerTab(state.drawerActiveTab || 'all', { preserveScroll: true });
+  }
+
   // Render Connected Activity Timeline Stream
-  function renderTimelineStream(task, mode = 'all') {
+  function renderTimelineStream(task, mode = 'all', options = {}) {
     if (!el.commentsList) return;
+    const drawerBody = document.querySelector('.drawer-body');
+    const prevScrollTop = drawerBody ? drawerBody.scrollTop : 0;
+    const wasNearBottom = drawerBody
+      ? (drawerBody.scrollHeight - drawerBody.scrollTop - drawerBody.clientHeight) < 60
+      : true;
     const allComments = (task.comments || []).filter(c => !c.isDeleted);
     let displayComments = allComments;
 
@@ -4575,9 +4778,12 @@
       `;
     }).join('');
 
-    const drawerBody = document.querySelector('.drawer-body');
     if (drawerBody) {
-      drawerBody.scrollTop = drawerBody.scrollHeight;
+      if (options.preserveScroll && !wasNearBottom) {
+        drawerBody.scrollTop = prevScrollTop;
+      } else {
+        drawerBody.scrollTop = drawerBody.scrollHeight;
+      }
     }
   }
 
@@ -4640,11 +4846,17 @@
     `).join('');
   }
 
+  let closeDrawerTimer = null;
+
   // Open Comments & Timeline Drawer
   function openCommentsDrawer(taskId) {
     const task = state.tasks.find(t => t.id === taskId);
     if (!task || (task.isDeleted && !isAdmin())) return;
 
+    if (closeDrawerTimer) {
+      clearTimeout(closeDrawerTimer);
+      closeDrawerTimer = null;
+    }
     state.activeDrawerTaskId = taskId;
     const isComplete = task.status === 'Completed' || Boolean(task.completedAt);
     const nextCycleDate = (task.nextCycleDueDate && (!task.dueDate || task.nextCycleDueDate > task.dueDate))
@@ -4710,7 +4922,10 @@
     if (!el.commentsDrawer) return;
     el.commentsDrawer.classList.remove('open');
     el.commentsDrawer.setAttribute('aria-hidden', 'true');
-    setTimeout(() => {
+    if (closeDrawerTimer) clearTimeout(closeDrawerTimer);
+    closeDrawerTimer = setTimeout(() => {
+      closeDrawerTimer = null;
+      if (el.commentsDrawer.classList.contains('open')) return;
       el.commentsDrawer.classList.add('hidden');
       state.activeDrawerTaskId = null;
     }, 280);
@@ -4949,7 +5164,7 @@
     }
   }
 
-  function handleEditCommentFormSubmit(e) {
+  async function handleEditCommentFormSubmit(e) {
     e.preventDefault();
     if (!isAdmin()) return;
 
@@ -4963,104 +5178,146 @@
 
     const task = state.tasks.find(t => t.id === taskId);
     if (!task) return;
-    const comment = (task.comments || []).find(c => c.id === commentId);
-    if (!comment) return;
+    const existingComment = (task.comments || []).find(c => c.id === commentId);
+    if (!existingComment) return;
 
-    const oldImage = comment.proofImage;
     const newImage = state.editCommentImageData;
+    const editedAt = new Date().toISOString();
+    const editedBy = getCurrentUserLabel();
 
-    comment.editedAt = new Date().toISOString();
-    comment.editedBy = getCurrentUserLabel();
+    try {
+      const committedTask = await mutateTaskInCloud(taskId, (targetTask) => {
+        const c = (targetTask.comments || []).find(item => item.id === commentId);
+        if (!c) return null;
+        const oldImage = c.proofImage;
 
-    if (comment.isVerification) {
-      comment.remarks = newText;
-      comment.proofImage = newImage;
+        c.editedAt = editedAt;
+        c.editedBy = editedBy;
 
-      const schedDate = comment.scheduledDueDate || task.dueDate;
-      const compDate = comment.completionDate || task.completedAt || TODAY_STR;
-      const nextDate = comment.nextCycleDueDate || task.nextCycleDueDate;
+        if (c.isVerification) {
+          c.remarks = newText;
+          c.proofImage = newImage;
 
-      comment.text = `✅ Maintenance Completed\nTask Scheduled Date: ${formatDateDisplay(schedDate)}\nCompleted on: ${formatDateDisplay(compDate)} by ${comment.author || 'Staff'}\nNext Cycle Date: ${nextDate ? formatDateDisplay(nextDate) : 'None'}\nRemarks: ${newText}`;
+          const schedDate = c.scheduledDueDate || targetTask.dueDate;
+          const compDate = c.completionDate || targetTask.completedAt || TODAY_STR;
+          const nextDate = c.nextCycleDueDate || targetTask.nextCycleDueDate;
 
-      if (task.proofImage === oldImage || !task.proofImage) {
-        task.proofImage = newImage || (task.comments || []).filter(c => c.id !== commentId && !c.isDeleted && c.proofImage).reverse()[0]?.proofImage || null;
+          c.text = `✅ Maintenance Completed\nTask Scheduled Date: ${formatDateDisplay(schedDate)}\nCompleted on: ${formatDateDisplay(compDate)} by ${c.author || 'Staff'}\nNext Cycle Date: ${nextDate ? formatDateDisplay(nextDate) : 'None'}\nRemarks: ${newText}`;
+
+          if (targetTask.proofImage === oldImage || !targetTask.proofImage) {
+            targetTask.proofImage = newImage || (targetTask.comments || []).filter(item => item.id !== commentId && !item.isDeleted && item.proofImage).reverse()[0]?.proofImage || null;
+          }
+          targetTask.completionRemarks = newText;
+        } else {
+          c.text = newText;
+          c.proofImage = newImage;
+          if (oldImage && targetTask.proofImage === oldImage) {
+            targetTask.proofImage = newImage || (targetTask.comments || []).filter(item => item.id !== commentId && !item.isDeleted && item.proofImage).reverse()[0]?.proofImage || null;
+          }
+        }
+        return targetTask;
+      }, task);
+
+      if (!committedTask) return;
+      saveState();
+
+      // Cross-notify the store account that Admin updated remarks/proof
+      sendAppNotification({
+        target: committedTask.store,
+        type: 'remark_updated',
+        title: 'Remark / Proof Updated by Admin',
+        message: `Admin updated remarks/evidence photo on "${committedTask.assetName}".`,
+        taskId: committedTask.id,
+        sender: 'Admin (Headquarters)'
+      });
+
+      closeEditCommentModal();
+
+      if (state.activeDrawerTaskId === taskId) {
+        switchDrawerTab(state.drawerActiveTab || 'all');
       }
-      task.completionRemarks = newText;
-    } else {
-      comment.text = newText;
-      comment.proofImage = newImage;
-      if (oldImage && task.proofImage === oldImage) {
-        task.proofImage = newImage || (task.comments || []).filter(c => c.id !== commentId && !c.isDeleted && c.proofImage).reverse()[0]?.proofImage || null;
-      }
+      render();
+      showToast(`Remark and photo updated & synced to ${committedTask.store} account.`);
+    } catch (err) {
+      console.warn('Error updating remark in cloud:', err);
+      alert('Failed to update remark in Cloud. Please check your connection and try again.');
     }
-
-    saveState();
-    syncTaskToCloud(task);
-
-    // Cross-notify the store account that Admin updated remarks/proof
-    sendAppNotification({
-      target: task.store,
-      type: 'remark_updated',
-      title: 'Remark / Proof Updated by Admin',
-      message: `Admin updated remarks/evidence photo on "${task.assetName}".`,
-      taskId: task.id,
-      sender: 'Admin (Headquarters)'
-    });
-
-    closeEditCommentModal();
-
-    if (state.activeDrawerTaskId === taskId) {
-      switchDrawerTab(state.drawerActiveTab || 'all');
-    }
-    render();
-    showToast(`Remark and photo updated & synced to ${task.store} account.`);
   }
 
+  let isSubmittingComment = false;
+
   // Handle Comment Submit
-  function handleCommentSubmit(e) {
+  async function handleCommentSubmit(e) {
     e.preventDefault();
-    if (!state.activeDrawerTaskId) return;
+    if (isSubmittingComment || !state.activeDrawerTaskId) return;
 
     const text = el.commentInput.value.trim();
     if (!text) return;
 
-    const task = state.tasks.find(t => t.id === state.activeDrawerTaskId);
+    const taskId = state.activeDrawerTaskId;
+    const task = state.tasks.find(t => t.id === taskId);
     if (!task) return;
 
-    task.comments = task.comments || [];
-    task.comments.push({
-      id: 'c-' + Date.now(),
+    const newComment = {
+      id: generateUniqueCommentId(),
       author: getCurrentUserLabel(),
       role: isAdmin() ? 'admin' : 'store',
       text: text,
       timestamp: new Date().toISOString()
-    });
+    };
 
-    saveState();
-    syncTaskToCloud(task);
+    const submitBtn = el.commentForm ? el.commentForm.querySelector('button[type="submit"]') : null;
+    const originalBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+    isSubmittingComment = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Posting...';
+    }
 
-    // Cross-notify (Store -> Admin or Admin -> Store)
-    const targetRecipient = isAdmin() ? task.store : 'admin';
-    sendAppNotification({
-      target: targetRecipient,
-      type: 'comment_added',
-      title: `New Remark on "${task.assetName}"`,
-      message: `${getCurrentUserLabel()}: "${text.length > 70 ? text.substring(0, 67) + '...' : text}"`,
-      taskId: task.id,
-      sender: getCurrentUserLabel()
-    });
+    try {
+      const committedTask = await mutateTaskInCloud(taskId, (targetTask) => {
+        targetTask.comments = targetTask.comments || [];
+        if (!targetTask.comments.some(c => c.id === newComment.id)) {
+          targetTask.comments.push(newComment);
+        }
+        return targetTask;
+      }, task);
 
-    // Update tab badges & refresh active view
-    updateDrawerBadges(task);
+      if (!committedTask) return;
 
-    switchDrawerTab(state.drawerActiveTab || 'all');
-    render();
-    el.commentInput.value = '';
-    showToast('Remark posted and synced to Cloud');
+      saveState();
+
+      // Cross-notify (Store -> Admin or Admin -> Store)
+      const targetRecipient = isAdmin() ? committedTask.store : 'admin';
+      sendAppNotification({
+        target: targetRecipient,
+        type: 'comment_added',
+        title: `New Remark on "${committedTask.assetName}"`,
+        message: `${getCurrentUserLabel()}: "${text.length > 70 ? text.substring(0, 67) + '...' : text}"`,
+        taskId: committedTask.id,
+        sender: getCurrentUserLabel()
+      });
+
+      // Update tab badges & refresh active view
+      updateDrawerBadges(committedTask);
+      switchDrawerTab(state.drawerActiveTab || 'all');
+      render();
+      el.commentInput.value = '';
+      showToast('Remark posted and synced to Cloud');
+    } catch (err) {
+      console.warn('Error posting comment to cloud:', err);
+      alert(getCloudSaveErrorMessage(err, 'post remark'));
+    } finally {
+      isSubmittingComment = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = originalBtnHtml;
+      }
+    }
   }
 
   // Update Asset Condition (Admin Only)
-  function updateTaskCondition(taskId, newCondition) {
+  async function updateTaskCondition(taskId, newCondition) {
     if (!isAdmin()) {
       alert('Permission denied. Only Admins can modify asset conditions.');
       return;
@@ -5071,31 +5328,33 @@
     const oldCondition = task.condition;
     if (oldCondition === newCondition) return;
 
-    task.condition = newCondition;
-    task.comments = task.comments || [];
-    task.comments.push({
-      id: 'c-' + Date.now(),
+    const sysComment = {
+      id: generateUniqueCommentId(),
       author: 'Admin (HQ Operations)',
       role: 'admin',
       isSystemEvent: true,
       text: `Admin updated condition from "${oldCondition}" to "${newCondition}".`,
       timestamp: new Date().toISOString()
-    });
+    };
 
-    saveState();
-    syncTaskToCloud(task);
-    render();
-    showToast(`Asset condition updated to "${newCondition}"`);
-  }
+    try {
+      await mutateTaskInCloud(taskId, (targetTask) => {
+        targetTask.condition = newCondition;
+        targetTask.comments = targetTask.comments || [];
+        if (!targetTask.comments.some(c => c.id === sysComment.id)) {
+          targetTask.comments.push(sysComment);
+        }
+        return targetTask;
+      }, task);
 
-  function escapeHTML(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
+      saveState();
+      render();
+      showToast(`Asset condition updated to "${newCondition}"`);
+    } catch (err) {
+      console.warn('Error updating condition in cloud:', err);
+      alert(getCloudSaveErrorMessage(err, 'update asset condition'));
+      render();
+    }
   }
 
   // Event Listeners
